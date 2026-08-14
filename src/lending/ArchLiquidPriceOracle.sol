@@ -30,33 +30,56 @@ contract ArchLiquidPriceOracle is PriceOracle, Ownable2Step {
     uint8 public constant MAX_UNDERLYING_DECIMALS = 36;
     // 10 ** 77 fits uint256; 10 ** 78 does not.
     uint8 public constant MAX_FEED_DECIMALS = 77;
+    // Keep the emergency liquidation window narrow. A long-lived stale price
+    // can itself be weaponized after the real market recovers, so governance
+    // cannot configure more than one additional hour beyond the default
+    // one-hour operational heartbeat.
+    uint64 public constant MAX_LIQUIDATION_STALENESS = 2 hours;
+    bool public constant isLiquidationAware = true;
 
     struct FeedConfig {
         AggregatorV3Interface feed;
         uint8 underlyingDecimals;
-        uint64 maxStaleness; // seconds; reject prices older than this
+        uint64 maxStaleness; // ordinary risk-increasing actions
+        uint64 maxLiquidationStaleness; // bounded liquidation-only fallback
     }
 
     mapping(address => FeedConfig) public feeds; // cToken => feed config
     mapping(address => uint8) public feedDecimals; // cached at configuration time
 
-    event FeedSet(address indexed cToken, address feed, uint8 underlyingDecimals, uint64 maxStaleness);
+    event FeedSet(
+        address indexed cToken,
+        address feed,
+        uint8 underlyingDecimals,
+        uint64 maxStaleness,
+        uint64 maxLiquidationStaleness
+    );
     event FeedDecimalsCached(address indexed cToken, uint8 feedDecimals);
 
     constructor(address owner_) Ownable(owner_) {}
 
     /// @notice Register (or update) the Chainlink feed for a cToken's underlying.
-    function setFeed(address cToken, AggregatorV3Interface feed, uint64 maxStaleness) external onlyOwner {
+    function setFeed(address cToken, AggregatorV3Interface feed, uint64 maxStaleness, uint64 maxLiquidationStaleness)
+        external
+        onlyOwner
+    {
         require(cToken != address(0) && address(feed) != address(0), "oracle: zero addr");
         require(maxStaleness > 0, "oracle: zero staleness");
+        require(maxLiquidationStaleness >= maxStaleness, "oracle: liquidation window too short");
+        require(maxLiquidationStaleness <= MAX_LIQUIDATION_STALENESS, "oracle: liquidation window too long");
         address underlying = CErc20Interface(cToken).underlying();
         uint8 dec = IERC20Decimals(underlying).decimals();
         require(dec <= MAX_UNDERLYING_DECIMALS, "oracle: decimals too high");
         uint8 feedDec = feed.decimals();
         require(feedDec <= MAX_FEED_DECIMALS, "oracle: feed decimals too high");
-        feeds[cToken] = FeedConfig({feed: feed, underlyingDecimals: dec, maxStaleness: maxStaleness});
+        feeds[cToken] = FeedConfig({
+            feed: feed,
+            underlyingDecimals: dec,
+            maxStaleness: maxStaleness,
+            maxLiquidationStaleness: maxLiquidationStaleness
+        });
         feedDecimals[cToken] = feedDec;
-        emit FeedSet(cToken, address(feed), dec, maxStaleness);
+        emit FeedSet(cToken, address(feed), dec, maxStaleness, maxLiquidationStaleness);
         emit FeedDecimalsCached(cToken, feedDec);
     }
 
@@ -68,13 +91,27 @@ contract ArchLiquidPriceOracle is PriceOracle, Ownable2Step {
     ///         engages instead of bricking liquidity math for every holder of
     ///         the asset.
     function getUnderlyingPrice(CToken cToken) external view override returns (uint256) {
+        return _getUnderlyingPrice(cToken, false);
+    }
+
+    /// @notice Price path used only by liquidation eligibility and seize math.
+    ///         It tolerates the separately configured longer window but still
+    ///         rejects invalid rounds and indefinitely stale prices.
+    function getUnderlyingPriceForLiquidation(CToken cToken) external view returns (uint256) {
+        return _getUnderlyingPrice(cToken, true);
+    }
+
+    function _getUnderlyingPrice(CToken cToken, bool forLiquidation) private view returns (uint256) {
         FeedConfig memory c = feeds[address(cToken)];
         if (address(c.feed) == address(0)) return 0;
 
-        (, int256 answer,, uint256 updatedAt,) = c.feed.latestRoundData();
+        (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound) =
+            c.feed.latestRoundData();
         if (answer <= 0) return 0;
-        // future-dated or older than the staleness bound: treat as unavailable
-        if (updatedAt > block.timestamp || block.timestamp - updatedAt > c.maxStaleness) return 0;
+        if (roundId == 0 || answeredInRound < roundId || startedAt == 0 || updatedAt == 0) return 0;
+        if (startedAt > updatedAt || updatedAt > block.timestamp) return 0;
+        uint64 staleness = forLiquidation ? c.maxLiquidationStaleness : c.maxStaleness;
+        if (block.timestamp - updatedAt > staleness) return 0;
 
         // safe: answer > 0 checked above, so it always fits uint256
         // forge-lint: disable-next-line(unsafe-typecast)

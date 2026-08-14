@@ -5,6 +5,14 @@ import {CErc20Immutable} from "compound/CErc20Immutable.sol";
 import {ComptrollerInterface} from "compound/ComptrollerInterface.sol";
 import {InterestRateModel} from "compound/InterestRateModel.sol";
 
+interface IPerSecondInterestRateModel {
+    function isPerSecondInterestRateModel() external view returns (bool);
+}
+
+interface IArchLiquidComptroller {
+    function isArchLiquidComptroller() external view returns (bool);
+}
+
 /// @notice ERC-3156 flash borrower callback.
 interface IERC3156FlashBorrower {
     function onFlashLoan(address initiator, address token, uint256 amount, uint256 fee, bytes calldata data)
@@ -25,12 +33,16 @@ interface IERC3156FlashBorrower {
 ///         (mint/redeem/borrow/repay) during the callback.
 contract ArchCErc20 is CErc20Immutable {
     bytes32 internal constant CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
+    address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
     uint256 public constant MAX_FLASH_FEE_BPS = 100; // 1% hard ceiling
+    bool public constant isTimestampBased = true;
 
     uint256 public flashFeeBps;
+    bool public isMarketSeeded;
 
     event FlashLoan(address indexed receiver, address indexed initiator, uint256 amount, uint256 fee);
     event NewFlashFee(uint256 oldBps, uint256 newBps);
+    event MarketSeeded(address indexed admin, uint256 underlyingAmount, uint256 burnedCTokens);
 
     constructor(
         address underlying_,
@@ -54,8 +66,81 @@ contract ArchCErc20 is CErc20Immutable {
             admin_
         )
     {
+        bool usesArchLiquidComptroller = false;
+        try IArchLiquidComptroller(address(comptroller_)).isArchLiquidComptroller() returns (bool marker) {
+            usesArchLiquidComptroller = marker;
+        } catch {}
+        require(usesArchLiquidComptroller, "market: ArchLiquid comptroller required");
+
+        bool usesPerSecondRates = false;
+        try IPerSecondInterestRateModel(address(interestRateModel_)).isPerSecondInterestRateModel() returns (
+            bool marker
+        ) {
+            usesPerSecondRates = marker;
+        } catch {}
+        require(usesPerSecondRates, "market: per-second rate model required");
         require(flashFeeBps_ <= MAX_FLASH_FEE_BPS, "flash: fee too high");
+
+        // Compound initializes this checkpoint through a base-constructor
+        // virtual call, which resolves to the base block-number implementation.
+        // Reset it explicitly so no deployed market can begin with mixed units.
+        accrualBlockNumber = block.timestamp;
         flashFeeBps = flashFeeBps_;
+    }
+
+    /// @dev Compound's inherited storage and ABI call this a block number, but
+    ///      every ArchLiquid market uses an elapsed-seconds clock.
+    function getBlockNumber() internal view override returns (uint256) {
+        return block.timestamp;
+    }
+
+    /// @dev ArchLiquid markets intentionally reject fee-on-transfer and other
+    ///      balance-mutating underlyings. This keeps the Comptroller's
+    ///      pre-transfer zero-share check exact and avoids accounting drift in
+    ///      mint, repay, reserve, and flash-loan paths.
+    function doTransferIn(address from, uint256 amount) internal override returns (uint256 actualAmount) {
+        actualAmount = super.doTransferIn(from, amount);
+        require(actualAmount == amount, "market: transfer amount mismatch");
+    }
+
+    /// @notice Explicit timestamp alias for the inherited
+    ///         `accrualBlockNumber` storage getter.
+    function accrualTimestamp() external view returns (uint256) {
+        return accrualBlockNumber;
+    }
+
+    /// @notice Permanently seeds an unlisted market before public minting is
+    ///         enabled. The initial cTokens are created directly at the dead
+    ///         address, so no first depositor can own a dust supply and inflate
+    ///         its exchange rate with a direct underlying donation.
+    function seedMarket(uint256 underlyingAmount) external nonReentrant returns (uint256 burnedCTokens) {
+        require(msg.sender == admin, "market seed: not admin");
+        require(!isMarketSeeded && totalSupply == 0, "market seed: already seeded");
+        require(underlyingAmount > 0, "market seed: zero amount");
+
+        uint256 actualSeedAmount = doTransferIn(msg.sender, underlyingAmount);
+        require(actualSeedAmount == underlyingAmount, "market seed: transfer mismatch");
+
+        burnedCTokens = div_(actualSeedAmount, Exp({mantissa: initialExchangeRateMantissa}));
+        require(burnedCTokens > 0, "market seed: zero cTokens");
+
+        isMarketSeeded = true;
+        totalSupply = burnedCTokens;
+        accountTokens[DEAD] = burnedCTokens;
+
+        emit Mint(DEAD, actualSeedAmount, burnedCTokens);
+        emit Transfer(address(this), DEAD, burnedCTokens);
+        emit MarketSeeded(msg.sender, actualSeedAmount, burnedCTokens);
+    }
+
+    /// @notice Current borrow rate per elapsed second, scaled by 1e18.
+    function borrowRatePerSecond() external view returns (uint256) {
+        return interestRateModel.getBorrowRate(getCashPrior(), totalBorrows, totalReserves);
+    }
+
+    /// @notice Current supply rate per elapsed second, scaled by 1e18.
+    function supplyRatePerSecond() external view returns (uint256) {
+        return interestRateModel.getSupplyRate(getCashPrior(), totalBorrows, totalReserves, reserveFactorMantissa);
     }
 
     /// @notice Maximum flashable amount: the market's currently-idle cash.
