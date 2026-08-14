@@ -13,9 +13,9 @@ flash liquidity built on a pinned Compound v2 codebase.
 |---|---|
 | [`ArchComptroller`](src/lending/ArchComptroller.sol) | Lists markets, checks account liquidity, enforces collateral factors and supply/borrow caps, and coordinates liquidation. |
 | [`ArchUnitroller`](src/lending/ArchUnitroller.sol) | Compound-compatible proxy and two-step administration for the comptroller. |
-| [`ArchCErc20`](src/lending/ArchCErc20.sol) | ERC-20 lending market with Compound supply/borrow behavior and ERC-3156 flash loans over idle cash. |
-| [`ArchLiquidPriceOracle`](src/lending/ArchLiquidPriceOracle.sol) | Converts configured Chainlink feed answers into Compound's underlying-price scale after freshness and decimal checks. |
-| [`ArchJumpRateModel`](src/lending/ArchJumpRateModel.sol) | Kinked utilization-based borrow rate inherited from Compound's `JumpRateModelV2`. |
+| [`ArchCErc20`](src/lending/ArchCErc20.sol) | Timestamp-native ERC-20 lending market with pre-listing burn seeding, exact-transfer accounting, zero-share protection, and ERC-3156 flash loans over idle cash. |
+| [`ArchLiquidPriceOracle`](src/lending/ArchLiquidPriceOracle.sol) | Converts configured Chainlink feed answers into Compound's price scale with separate bounded operational and liquidation freshness windows. |
+| [`ArchJumpRateModel`](src/lending/ArchJumpRateModel.sol) | Compound-interface-compatible kinked utilization curve expressed per elapsed second. |
 | [`DeployLending`](script/DeployLending.s.sol) | Deploys the comptroller proxy, implementation, oracle, and rate model with conservative initial parameters. |
 
 ## Architecture
@@ -81,13 +81,20 @@ a secure signer for live deployments.
 
 ## Add a market
 
-After deploying an `ArchCErc20` for an underlying asset, the comptroller and
-oracle controllers configure it in this order:
+After deploying an `ArchCErc20` for an underlying asset, configure and activate
+it in this order. Public minting stays unavailable until `_supportMarket`:
 
 ```solidity
-comptroller._supportMarket(cToken);
-oracle.setFeed(address(cToken), chainlinkFeed, maxStaleness);
-comptroller._setCollateralFactor(cToken, 0.70e18);
+oracle.setFeed(
+    address(cToken),
+    chainlinkFeed,
+    1 hours, // ordinary actions
+    2 hours  // liquidation-only maximum
+);
+
+underlying.approve(address(cToken), seedAmount);
+cToken.seedMarket(seedAmount); // mints the initial shares to 0x...dEaD
+require(comptroller._supportMarket(cToken) == 0, "listing failed");
 
 CToken[] memory markets = new CToken[](1);
 markets[0] = cToken;
@@ -101,17 +108,33 @@ borrowCaps[0] = 500_000 ether;
 comptroller._setMarketBorrowCaps(markets, borrowCaps);
 
 cToken._setReserveFactor(0.20e18);
+require(
+    comptroller._setCollateralFactor(cToken, 0.70e18) == 0,
+    "collateral config failed"
+);
 ```
 
 The example values are illustrative, not recommended parameters. Collateral
 factors, staleness limits, caps, reserve factors, interest curves, liquidity,
 and oracle selection require asset- and network-specific risk analysis.
 
+The permanently burned seed must be worth at least $1,000 at the configured
+oracle price. Listing verifies that all initial cTokens are held by the
+canonical dead address. A nonzero collateral factor additionally requires
+finite nonzero supply and borrow caps. These checks prevent the Compound-v2
+empty-pool donation attack from starting with attacker-owned dust shares.
+
 `setFeed` caches the underlying and feed decimals when configured. It rejects
-underlying decimals above 36, feed decimals above 77, zero staleness, and zero
-addresses. `getUnderlyingPrice` returns zero when a feed is missing,
-non-positive, future-dated, stale, or cannot be scaled safely; the comptroller
-treats that sentinel as a price error.
+underlying decimals above 36, feed decimals above 77, zero staleness, a
+liquidation window shorter than the operational window, and any liquidation
+window above two hours. Missing, incomplete, non-positive, future-dated, stale,
+or unscalable rounds return zero and fail closed.
+
+Ordinary borrowing, collateral withdrawal, transfer, and market-exit checks use
+the shorter operational window. Liquidation eligibility and seize math use the
+separately bounded liquidation window. An entered market with no borrow and no
+effective collateral contribution is ignored only during liquidation, so an
+expired feed for an unused market cannot be used as a liquidation veto.
 
 ## Supply, collateralize, borrow, and repay
 
@@ -183,12 +206,24 @@ The comptroller supports:
 - separate pause and cap guardians; and
 - account-liquidity and hypothetical-liquidity queries.
 
+Markets and their interest model are unit-gated. `ArchCErc20` accrues against
+`block.timestamp`, resets the inherited Compound checkpoint to timestamp units
+at construction, and accepts only an `ArchJumpRateModel` carrying the
+per-second marker. The comptroller accepts only timestamp-native ArchLiquid
+markets. Legacy ABI names such as `borrowRatePerBlock()` remain for Compound
+compatibility but return a per-second value; use `borrowRatePerSecond()` and
+`supplyRatePerSecond()` in new integrations.
+
 COMP distribution is disabled. Nonzero reward speeds revert, and grant paths
 do not transfer a governance reward token.
 
 The cToken administrator controls reserve factor, reserve reduction, interest
-model updates, flash-loan fee, and its two-step admin transfer. Those roles
-should be held by the intended governed controller, not a deployment key.
+model updates, flash-loan fee, comptroller replacement, and its two-step admin
+transfer. The Unitroller administrator can replace the comptroller
+implementation. These are explicit trust boundaries inherited from Compound
+v2, not permissions available to public callers. Production administration
+should use a reviewed multisig plus timelock, with monitoring for every admin
+change; do not leave these roles on a deployment key.
 
 ## Dependency pins
 
@@ -203,10 +238,13 @@ carry their own file-level notices and repository license.
 
 ## Tests
 
-The suites cover supply and borrow flows, collateral enforcement, liquidation,
-supply caps, reserve accrual, stale and malformed oracle data, decimal-scaling
-boundaries, permanently disabled COMP distribution, flash-loan repayment,
-callback validation, cash limits, reserve accounting, and fee bounds.
+The suites cover supply and borrow flows, collateral enforcement, timestamp
+annualization, market activation, the Compound empty-pool donation attack,
+zero-share mints, exact-transfer underlyings, liquidation through bounded stale
+prices, unused-market liquidation vetoes, supply and borrow caps, reserve
+accrual, malformed oracle data, decimal-scaling boundaries, upgrade storage
+preservation, permanently disabled COMP distribution, flash-loan repayment,
+callback reentrancy, cash limits, reserve accounting, and fee bounds.
 
 ```bash
 forge fmt --check

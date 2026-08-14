@@ -8,6 +8,19 @@ import "compound/ComptrollerInterface.sol";
 import "compound/ComptrollerStorage.sol";
 import "compound/Unitroller.sol";
 
+interface IArchTimestampCToken {
+    function isTimestampBased() external view returns (bool);
+}
+
+interface IArchSeededCToken is IArchTimestampCToken {
+    function isMarketSeeded() external view returns (bool);
+}
+
+interface IArchLiquidationPriceOracle {
+    function isLiquidationAware() external view returns (bool);
+    function getUnderlyingPriceForLiquidation(CToken cToken) external view returns (uint256);
+}
+
 /**
  * @title ArchComptroller
  * @notice Risk manager for the ArchLiquid lending market.
@@ -18,11 +31,22 @@ import "compound/Unitroller.sol";
 abstract contract ArchComptrollerStorage is ComptrollerV7Storage {
     /// @notice Per-market supply cap in underlying units (0 = uncapped).
     mapping(address => uint256) public supplyCaps;
+    /// @notice USD value of the permanently burned activation seed, 1e18-scaled.
+    mapping(address => uint256) public marketSeedValueMantissa;
 }
 
 contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, ComptrollerErrorReporter, ExponentialNoError {
+    error LiquidationAwareOracleRequired();
+    error MintWouldCreateZeroShares();
+    error MarketActivationFailed();
+    error FiniteCapRequired();
+
+    address public constant DEAD = 0x000000000000000000000000000000000000dEaD;
+    uint256 public constant MINIMUM_MARKET_SEED_VALUE = 1_000e18;
+    bool public constant isArchLiquidComptroller = true;
     /// @notice Emitted when an admin supports a market
     event MarketListed(CToken cToken);
+    event MarketSeedValidated(CToken indexed cToken, uint256 burnedCTokens, uint256 seedValueMantissa);
 
     /// @notice Emitted when an account enters a market
     event MarketEntered(CToken cToken, address account);
@@ -242,12 +266,22 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      * @param mintAmount The amount of underlying being supplied to the market in exchange for tokens
      * @return 0 if the mint is allowed, otherwise a semi-opaque error code (See ErrorReporter.sol)
      */
-    function mintAllowed(address cToken, address minter, uint256 mintAmount) external override returns (uint256) {
+    function mintAllowed(address cToken, address minter, uint256 mintAmount) external view override returns (uint256) {
+        minter;
         // Pausing is a very serious situation - we revert to sound the alarms
         require(!mintGuardianPaused[cToken], "mint is paused");
 
         if (!markets[cToken].isListed) {
             return uint256(Error.MARKET_NOT_LISTED);
+        }
+
+        // A direct underlying donation can inflate a Compound V2 market's
+        // exchange rate. Reject deposits that would round down to zero shares
+        // before any token transfer occurs. ArchCErc20 enforces exact-transfer
+        // underlyings, so the requested and received amounts cannot diverge.
+        uint256 exchangeRateMantissa = CToken(cToken).exchangeRateStored();
+        if (mintAmount == 0 || div_(mintAmount, Exp({mantissa: exchangeRateMantissa})) == 0) {
+            revert MintWouldCreateZeroShares();
         }
 
         // ArchLiquid addition: enforce the per-market supply cap (0 = uncapped).
@@ -259,10 +293,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
             uint256 totalUnderlying = token.getCash() + token.totalBorrows() - token.totalReserves();
             require(totalUnderlying + mintAmount <= supplyCap, "market supply cap reached");
         }
-
-        // Keep the flywheel moving
-        updateCompSupplyIndex(cToken);
-        distributeSupplierComp(cToken, minter);
 
         return uint256(Error.NO_ERROR);
     }
@@ -297,15 +327,16 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      * @param redeemTokens The number of cTokens to exchange for the underlying asset in the market
      * @return 0 if the redeem is allowed, otherwise a semi-opaque error code (See ErrorReporter.sol)
      */
-    function redeemAllowed(address cToken, address redeemer, uint256 redeemTokens) external override returns (uint256) {
+    function redeemAllowed(address cToken, address redeemer, uint256 redeemTokens)
+        external
+        view
+        override
+        returns (uint256)
+    {
         uint256 allowed = redeemAllowedInternal(cToken, redeemer, redeemTokens);
         if (allowed != uint256(Error.NO_ERROR)) {
             return allowed;
         }
-
-        // Keep the flywheel moving
-        updateCompSupplyIndex(cToken);
-        distributeSupplierComp(cToken, redeemer);
 
         return uint256(Error.NO_ERROR);
     }
@@ -408,11 +439,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
             return uint256(Error.INSUFFICIENT_LIQUIDITY);
         }
 
-        // Keep the flywheel moving
-        Exp memory borrowIndex = Exp({mantissa: CToken(cToken).borrowIndex()});
-        updateCompBorrowIndex(cToken, borrowIndex);
-        distributeBorrowerComp(cToken, borrower, borrowIndex);
-
         return uint256(Error.NO_ERROR);
     }
 
@@ -444,6 +470,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      */
     function repayBorrowAllowed(address cToken, address payer, address borrower, uint256 repayAmount)
         external
+        view
         override
         returns (uint256)
     {
@@ -455,11 +482,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         if (!markets[cToken].isListed) {
             return uint256(Error.MARKET_NOT_LISTED);
         }
-
-        // Keep the flywheel moving
-        Exp memory borrowIndex = Exp({mantissa: CToken(cToken).borrowIndex()});
-        updateCompBorrowIndex(cToken, borrowIndex);
-        distributeBorrowerComp(cToken, borrower, borrowIndex);
 
         return uint256(Error.NO_ERROR);
     }
@@ -505,7 +527,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         address liquidator,
         address borrower,
         uint256 repayAmount
-    ) external override returns (uint256) {
+    ) external view override returns (uint256) {
         // Shh - currently unused
         liquidator;
 
@@ -520,7 +542,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
             require(borrowBalance >= repayAmount, "Can not repay more than the total borrow");
         } else {
             /* The borrower must have shortfall in order to be liquidatable */
-            (Error err,, uint256 shortfall) = getAccountLiquidityInternal(borrower);
+            (Error err,, uint256 shortfall) = getAccountLiquidityInternalForLiquidation(borrower);
             if (err != Error.NO_ERROR) {
                 return uint256(err);
             }
@@ -582,11 +604,13 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         address liquidator,
         address borrower,
         uint256 seizeTokens
-    ) external override returns (uint256) {
+    ) external view override returns (uint256) {
         // Pausing is a very serious situation - we revert to sound the alarms
         require(!seizeGuardianPaused, "seize is paused");
 
         // Shh - currently unused
+        liquidator;
+        borrower;
         seizeTokens;
 
         if (!markets[cTokenCollateral].isListed || !markets[cTokenBorrowed].isListed) {
@@ -596,11 +620,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         if (CToken(cTokenCollateral).comptroller() != CToken(cTokenBorrowed).comptroller()) {
             return uint256(Error.COMPTROLLER_MISMATCH);
         }
-
-        // Keep the flywheel moving
-        updateCompSupplyIndex(cTokenCollateral);
-        distributeSupplierComp(cTokenCollateral, borrower);
-        distributeSupplierComp(cTokenCollateral, liquidator);
 
         return uint256(Error.NO_ERROR);
     }
@@ -643,9 +662,11 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      */
     function transferAllowed(address cToken, address src, address dst, uint256 transferTokens)
         external
+        view
         override
         returns (uint256)
     {
+        dst;
         // Pausing is a very serious situation - we revert to sound the alarms
         require(!transferGuardianPaused, "transfer is paused");
 
@@ -655,11 +676,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         if (allowed != uint256(Error.NO_ERROR)) {
             return allowed;
         }
-
-        // Keep the flywheel moving
-        updateCompSupplyIndex(cToken);
-        distributeSupplierComp(cToken, src);
-        distributeSupplierComp(cToken, dst);
 
         return uint256(Error.NO_ERROR);
     }
@@ -727,6 +743,14 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         return getHypotheticalAccountLiquidityInternal(account, CToken(address(0)), 0, 0);
     }
 
+    function getAccountLiquidityInternalForLiquidation(address account)
+        internal
+        view
+        returns (Error, uint256, uint256)
+    {
+        return _getHypotheticalAccountLiquidityInternal(account, CToken(address(0)), 0, 0, true);
+    }
+
     /**
      * @notice Determine what the account liquidity would be if the given amounts were redeemed/borrowed
      * @param cTokenModify The market to hypothetically redeem/borrow in
@@ -767,6 +791,16 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         uint256 redeemTokens,
         uint256 borrowAmount
     ) internal view returns (Error, uint256, uint256) {
+        return _getHypotheticalAccountLiquidityInternal(account, cTokenModify, redeemTokens, borrowAmount, false);
+    }
+
+    function _getHypotheticalAccountLiquidityInternal(
+        address account,
+        CToken cTokenModify,
+        uint256 redeemTokens,
+        uint256 borrowAmount,
+        bool forLiquidation
+    ) private view returns (Error, uint256, uint256) {
         AccountLiquidityLocalVars memory vars; // Holds all our calculation results
         uint256 oErr;
 
@@ -783,10 +817,24 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
                 return (Error.SNAPSHOT_ERROR, 0, 0);
             }
             vars.collateralFactor = Exp({mantissa: markets[address(asset)].collateralFactorMantissa});
+
+            // An account can enter a market without ever supplying or
+            // borrowing it. Its expired feed must not become a free
+            // liquidation veto for otherwise unrelated debt. A zero-balance
+            // market contributes nothing; a collateral-disabled market with no
+            // borrow also contributes nothing. Ordinary user actions retain
+            // the stricter all-entered-market freshness behavior.
+            if (
+                forLiquidation && vars.borrowBalance == 0
+                    && (vars.cTokenBalance == 0 || vars.collateralFactor.mantissa == 0)
+            ) continue;
+
             vars.exchangeRate = Exp({mantissa: vars.exchangeRateMantissa});
 
             // Get the normalized price of the asset
-            vars.oraclePriceMantissa = oracle.getUnderlyingPrice(asset);
+            vars.oraclePriceMantissa = forLiquidation
+                ? IArchLiquidationPriceOracle(address(oracle)).getUnderlyingPriceForLiquidation(asset)
+                : oracle.getUnderlyingPrice(asset);
             if (vars.oraclePriceMantissa == 0) {
                 return (Error.PRICE_ERROR, 0, 0);
             }
@@ -839,8 +887,10 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         returns (uint256, uint256)
     {
         /* Read oracle prices for borrowed and collateral markets */
-        uint256 priceBorrowedMantissa = oracle.getUnderlyingPrice(CToken(cTokenBorrowed));
-        uint256 priceCollateralMantissa = oracle.getUnderlyingPrice(CToken(cTokenCollateral));
+        uint256 priceBorrowedMantissa =
+            IArchLiquidationPriceOracle(address(oracle)).getUnderlyingPriceForLiquidation(CToken(cTokenBorrowed));
+        uint256 priceCollateralMantissa =
+            IArchLiquidationPriceOracle(address(oracle)).getUnderlyingPriceForLiquidation(CToken(cTokenCollateral));
         if (priceBorrowedMantissa == 0 || priceCollateralMantissa == 0) {
             return (uint256(Error.PRICE_ERROR), 0);
         }
@@ -877,6 +927,10 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         // Check caller is admin
         if (msg.sender != admin) {
             return fail(Error.UNAUTHORIZED, FailureInfo.SET_PRICE_ORACLE_OWNER_CHECK);
+        }
+
+        if (!IArchLiquidationPriceOracle(address(newOracle)).isLiquidationAware()) {
+            revert LiquidationAwareOracleRequired();
         }
 
         // Track the old oracle for the comptroller
@@ -939,6 +993,12 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         if (newCollateralFactorMantissa != 0 && oracle.getUnderlyingPrice(cToken) == 0) {
             return fail(Error.PRICE_ERROR, FailureInfo.SET_COLLATERAL_FACTOR_WITHOUT_PRICE);
         }
+        if (newCollateralFactorMantissa != 0) {
+            if (marketSeedValueMantissa[address(cToken)] < MINIMUM_MARKET_SEED_VALUE) {
+                revert MarketActivationFailed();
+            }
+            if (supplyCaps[address(cToken)] == 0 || borrowCaps[address(cToken)] == 0) revert FiniteCapRequired();
+        }
 
         // Set market's collateral factor to new collateral factor, remember old value
         uint256 oldCollateralFactorMantissa = market.collateralFactorMantissa;
@@ -989,18 +1049,29 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
             return fail(Error.MARKET_ALREADY_LISTED, FailureInfo.SUPPORT_MARKET_EXISTS);
         }
 
-        cToken.isCToken(); // Sanity check to make sure its really a CToken
+        if (!cToken.isCToken()) revert MarketActivationFailed();
+        IArchSeededCToken archMarket = IArchSeededCToken(address(cToken));
+        if (!archMarket.isTimestampBased() || !archMarket.isMarketSeeded()) revert MarketActivationFailed();
+
+        uint256 burnedCTokens = cToken.totalSupply();
+        if (burnedCTokens == 0 || cToken.balanceOf(DEAD) != burnedCTokens) revert MarketActivationFailed();
+        uint256 seedUnderlying = mul_ScalarTruncate(Exp({mantissa: cToken.exchangeRateStored()}), burnedCTokens);
+        uint256 seedPrice = oracle.getUnderlyingPrice(cToken);
+        if (seedPrice == 0) revert MarketActivationFailed();
+        uint256 seedValueMantissa = mul_ScalarTruncate(Exp({mantissa: seedPrice}), seedUnderlying);
+        if (seedValueMantissa < MINIMUM_MARKET_SEED_VALUE) revert MarketActivationFailed();
 
         // Note that isComped is not in active use anymore
         Market storage newMarket = markets[address(cToken)];
         newMarket.isListed = true;
         newMarket.isComped = false;
         newMarket.collateralFactorMantissa = 0;
+        marketSeedValueMantissa[address(cToken)] = seedValueMantissa;
 
         _addMarketInternal(address(cToken));
-        _initializeMarket(address(cToken));
 
         emit MarketListed(cToken);
+        emit MarketSeedValidated(cToken, burnedCTokens, seedValueMantissa);
 
         return uint256(Error.NO_ERROR);
     }
@@ -1010,31 +1081,6 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
             require(allMarkets[i] != CToken(cToken), "market already added");
         }
         allMarkets.push(CToken(cToken));
-    }
-
-    function _initializeMarket(address cToken) internal {
-        uint32 blockNumber = safe32(getBlockNumber(), "block number exceeds 32 bits");
-
-        CompMarketState storage supplyState = compSupplyState[cToken];
-        CompMarketState storage borrowState = compBorrowState[cToken];
-
-        /*
-         * Update market state indices
-         */
-        if (supplyState.index == 0) {
-            // Initialize supply state index with default value
-            supplyState.index = compInitialIndex;
-        }
-
-        if (borrowState.index == 0) {
-            // Initialize borrow state index with default value
-            borrowState.index = compInitialIndex;
-        }
-
-        /*
-         * Update market state block numbers
-         */
-        supplyState.block = borrowState.block = blockNumber;
     }
 
     /**
@@ -1055,6 +1101,9 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         require(numMarkets != 0 && numMarkets == numBorrowCaps, "invalid input");
 
         for (uint256 i = 0; i < numMarkets; i++) {
+            if (newBorrowCaps[i] == 0 && markets[address(cTokens[i])].collateralFactorMantissa != 0) {
+                revert FiniteCapRequired();
+            }
             borrowCaps[address(cTokens[i])] = newBorrowCaps[i];
             emit NewBorrowCap(cTokens[i], newBorrowCaps[i]);
         }
@@ -1077,6 +1126,9 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         require(numMarkets != 0 && numMarkets == numSupplyCaps, "invalid input");
 
         for (uint256 i = 0; i < numMarkets; i++) {
+            if (newSupplyCaps[i] == 0 && markets[address(cTokens[i])].collateralFactorMantissa != 0) {
+                revert FiniteCapRequired();
+            }
             supplyCaps[address(cTokens[i])] = newSupplyCaps[i];
             emit NewSupplyCap(cTokens[i], newSupplyCaps[i]);
         }
@@ -1165,51 +1217,8 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
     }
 
     /// @notice Delete this function after proposal 65 is executed
-    function fixBadAccruals(address[] calldata affectedUsers, uint256[] calldata amounts) external {
-        require(msg.sender == admin, "Only admin can call this function"); // Only the timelock can call this function
-        require(!proposal65FixExecuted, "Already executed this one-off function"); // Require that this function is only called once
-        require(affectedUsers.length == amounts.length, "Invalid input");
-
-        // Loop variables
-        address user;
-        uint256 currentAccrual;
-        uint256 amountToSubtract;
-        uint256 newAccrual;
-
-        // Iterate through all affected users
-        for (uint256 i = 0; i < affectedUsers.length; ++i) {
-            user = affectedUsers[i];
-            currentAccrual = compAccrued[user];
-
-            amountToSubtract = amounts[i];
-
-            // The case where the user has claimed and received an incorrect amount of COMP.
-            // The user has less currently accrued than the amount they incorrectly received.
-            if (amountToSubtract > currentAccrual) {
-                // Amount of COMP the user owes the protocol
-                uint256 accountReceivable = amountToSubtract - currentAccrual; // Underflow safe since amountToSubtract > currentAccrual
-
-                uint256 oldReceivable = compReceivable[user];
-                uint256 newReceivable = add_(oldReceivable, accountReceivable);
-
-                // Accounting: record the COMP debt for the user
-                compReceivable[user] = newReceivable;
-
-                emit CompReceivableUpdated(user, oldReceivable, newReceivable);
-
-                amountToSubtract = currentAccrual;
-            }
-
-            if (amountToSubtract > 0) {
-                // Subtract the bad accrual amount from what they have accrued.
-                // Users will keep whatever they have correctly accrued.
-                compAccrued[user] = newAccrual = sub_(currentAccrual, amountToSubtract);
-
-                emit CompAccruedAdjusted(user, currentAccrual, newAccrual);
-            }
-        }
-
-        proposal65FixExecuted = true; // Makes it so that this function cannot be called again
+    function fixBadAccruals(address[] calldata, uint256[] calldata) external pure {
+        revert("comptroller: COMP disabled");
     }
 
     /**
@@ -1380,25 +1389,16 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      * @notice Calculate additional accrued COMP for a contributor since last accrual
      * @param contributor The address to calculate contributor rewards for
      */
-    function updateContributorRewards(address contributor) public {
-        uint256 compSpeed = compContributorSpeeds[contributor];
-        uint256 blockNumber = getBlockNumber();
-        uint256 deltaBlocks = sub_(blockNumber, lastContributorBlock[contributor]);
-        if (deltaBlocks > 0 && compSpeed > 0) {
-            uint256 newAccrued = mul_(deltaBlocks, compSpeed);
-            uint256 contributorAccrued = add_(compAccrued[contributor], newAccrued);
-
-            compAccrued[contributor] = contributorAccrued;
-            lastContributorBlock[contributor] = blockNumber;
-        }
+    function updateContributorRewards(address contributor) public pure {
+        contributor;
     }
 
     /**
      * @notice Claim all the comp accrued by holder in all markets
      * @param holder The address to claim COMP for
      */
-    function claimComp(address holder) public {
-        return claimComp(holder, allMarkets);
+    function claimComp(address holder) public pure {
+        holder;
     }
 
     /**
@@ -1406,10 +1406,9 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      * @param holder The address to claim COMP for
      * @param cTokens The list of markets to claim COMP in
      */
-    function claimComp(address holder, CToken[] memory cTokens) public {
-        address[] memory holders = new address[](1);
-        holders[0] = holder;
-        claimComp(holders, cTokens, true, true);
+    function claimComp(address holder, CToken[] memory cTokens) public pure {
+        holder;
+        cTokens;
     }
 
     /**
@@ -1419,27 +1418,11 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      * @param borrowers Whether or not to claim COMP earned by borrowing
      * @param suppliers Whether or not to claim COMP earned by supplying
      */
-    function claimComp(address[] memory holders, CToken[] memory cTokens, bool borrowers, bool suppliers) public {
-        for (uint256 i = 0; i < cTokens.length; i++) {
-            CToken cToken = cTokens[i];
-            require(markets[address(cToken)].isListed, "market must be listed");
-            if (borrowers == true) {
-                Exp memory borrowIndex = Exp({mantissa: cToken.borrowIndex()});
-                updateCompBorrowIndex(address(cToken), borrowIndex);
-                for (uint256 j = 0; j < holders.length; j++) {
-                    distributeBorrowerComp(address(cToken), holders[j], borrowIndex);
-                }
-            }
-            if (suppliers == true) {
-                updateCompSupplyIndex(address(cToken));
-                for (uint256 j = 0; j < holders.length; j++) {
-                    distributeSupplierComp(address(cToken), holders[j]);
-                }
-            }
-        }
-        for (uint256 j = 0; j < holders.length; j++) {
-            compAccrued[holders[j]] = grantCompInternal(holders[j], compAccrued[holders[j]]);
-        }
+    function claimComp(address[] memory holders, CToken[] memory cTokens, bool borrowers, bool suppliers) public pure {
+        holders;
+        cTokens;
+        borrowers;
+        suppliers;
     }
 
     /**
@@ -1465,8 +1448,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      */
     function _grantComp(address recipient, uint256 amount) public {
         require(adminOrInitializing(), "only admin can grant comp");
-        uint256 amountLeft = grantCompInternal(recipient, amount);
-        require(amountLeft == 0, "insufficient comp for grant");
+        require(amount == 0, "comptroller: COMP disabled");
         emit CompGranted(recipient, amount);
     }
 
@@ -1478,6 +1460,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
      */
     function _setCompSpeeds(CToken[] memory cTokens, uint256[] memory supplySpeeds, uint256[] memory borrowSpeeds)
         public
+        view
     {
         require(adminOrInitializing(), "only admin can set comp speed");
 
@@ -1489,7 +1472,7 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
 
         for (uint256 i = 0; i < numTokens; ++i) {
             require(supplySpeeds[i] == 0 && borrowSpeeds[i] == 0, "comptroller: COMP disabled");
-            setCompSpeedInternal(cTokens[i], supplySpeeds[i], borrowSpeeds[i]);
+            require(markets[address(cTokens[i])].isListed, "comp market is not listed");
         }
     }
 
@@ -1502,15 +1485,8 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
         require(adminOrInitializing(), "only admin can set comp speed");
         require(compSpeed == 0, "comptroller: COMP disabled");
 
-        // note that COMP speed could be set to 0 to halt liquidity rewards for a contributor
-        updateContributorRewards(contributor);
-        if (compSpeed == 0) {
-            // release storage
-            delete lastContributorBlock[contributor];
-        } else {
-            lastContributorBlock[contributor] = getBlockNumber();
-        }
-        compContributorSpeeds[contributor] = compSpeed;
+        delete lastContributorBlock[contributor];
+        delete compContributorSpeeds[contributor];
 
         emit ContributorCompSpeedUpdated(contributor, compSpeed);
     }
@@ -1535,6 +1511,9 @@ contract ArchComptroller is ArchComptrollerStorage, ComptrollerInterface, Comptr
     }
 
     function getBlockNumber() public view virtual returns (uint256) {
+        // COMP distribution is permanently disabled, so this legacy clock is
+        // isolated from cToken interest accounting. Keeping the upstream unit
+        // also preserves the uint32 reward-index horizon.
         return block.number;
     }
 

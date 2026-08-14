@@ -3,19 +3,48 @@ pragma solidity 0.8.30;
 
 import {Test} from "forge-std/Test.sol";
 import {ArchCErc20, IERC3156FlashBorrower} from "../src/lending/ArchCErc20.sol";
-import {MockERC20, MockFlashBorrower} from "./mocks/Mocks.sol";
-import {Comptroller} from "compound/Comptroller.sol";
-import {Unitroller} from "compound/Unitroller.sol";
+import {ArchJumpRateModel} from "../src/lending/ArchJumpRateModel.sol";
+import {ArchComptroller} from "../src/lending/ArchComptroller.sol";
+import {ArchLiquidPriceOracle, AggregatorV3Interface} from "../src/lending/ArchLiquidPriceOracle.sol";
+import {MockERC20, MockFlashBorrower, MockAggregator} from "./mocks/Mocks.sol";
+import {ArchUnitroller} from "../src/lending/ArchUnitroller.sol";
 import {ComptrollerInterface} from "compound/ComptrollerInterface.sol";
-import {JumpRateModelV2} from "compound/JumpRateModelV2.sol";
 import {InterestRateModel} from "compound/InterestRateModel.sol";
+import {PriceOracle} from "compound/PriceOracle.sol";
+
+contract ReentrantFlashBorrower is IERC3156FlashBorrower {
+    bytes32 private constant CALLBACK_SUCCESS = keccak256("ERC3156FlashBorrower.onFlashLoan");
+
+    ArchCErc20 public immutable market;
+    MockERC20 public immutable token;
+    bool public reentryBlocked;
+
+    constructor(ArchCErc20 market_, MockERC20 token_) {
+        market = market_;
+        token = token_;
+    }
+
+    function onFlashLoan(address, address tokenAddress, uint256 amount, uint256 fee, bytes calldata)
+        external
+        returns (bytes32)
+    {
+        require(msg.sender == address(market) && tokenAddress == address(token), "unexpected callback");
+        try market.flashLoan(this, tokenAddress, 1, "") returns (bool) {
+            revert("reentry unexpectedly succeeded");
+        } catch {
+            reentryBlocked = true;
+        }
+        token.approve(address(market), amount + fee);
+        return CALLBACK_SUCCESS;
+    }
+}
 
 /// @notice ERC-3156 flash loans on the ArchCErc20 market (Compound v2 CErc20
 ///         extended). Verifies the loan is delivered, repaid with fee, the fee
 ///         accrues to protocol reserves, and every abuse path reverts.
 contract ArchFlashLoanTest is Test {
-    Comptroller comptroller;
-    JumpRateModelV2 irm;
+    ArchComptroller comptroller;
+    ArchJumpRateModel irm;
     MockERC20 usdc;
     ArchCErc20 cUSDC;
     MockFlashBorrower borrower;
@@ -26,13 +55,17 @@ contract ArchFlashLoanTest is Test {
     uint256 constant FLASH_FEE_BPS = 5; // 0.05%
 
     function setUp() public {
-        Unitroller unitroller = new Unitroller();
-        Comptroller impl = new Comptroller();
+        vm.warp(1_000_000);
+        ArchUnitroller unitroller = new ArchUnitroller();
+        ArchComptroller impl = new ArchComptroller();
         unitroller._setPendingImplementation(address(impl));
         impl._become(unitroller);
-        comptroller = Comptroller(payable(address(unitroller)));
+        comptroller = ArchComptroller(payable(address(unitroller)));
 
-        irm = new JumpRateModelV2(0.02e18, 0.1e18, 1e18, 0.8e18, admin);
+        ArchLiquidPriceOracle oracle = new ArchLiquidPriceOracle(admin);
+        comptroller._setPriceOracle(PriceOracle(address(oracle)));
+
+        irm = new ArchJumpRateModel(0.02e18, 0.1e18, 1e18, 0.8e18, admin);
         usdc = new MockERC20("USD Coin", "USDC");
 
         cUSDC = new ArchCErc20(
@@ -46,13 +79,20 @@ contract ArchFlashLoanTest is Test {
             payable(admin),
             FLASH_FEE_BPS
         );
+        MockAggregator feed = new MockAggregator(8, 1e8);
+        feed.setAnswer(1e8, block.timestamp);
+        oracle.setFeed(address(cUSDC), AggregatorV3Interface(address(feed)), 1 hours, 2 hours);
+
+        usdc.mint(admin, 1_000e18);
+        usdc.approve(address(cUSDC), type(uint256).max);
+        cUSDC.seedMarket(1_000e18);
         comptroller._supportMarket(cUSDC);
 
         // seed the market with cash so there is something to flash-borrow
-        usdc.mint(lender, 1_000_000e18);
+        usdc.mint(lender, 999_000e18);
         vm.startPrank(lender);
         usdc.approve(address(cUSDC), type(uint256).max);
-        cUSDC.mint(1_000_000e18);
+        cUSDC.mint(999_000e18);
         vm.stopPrank();
 
         borrower = new MockFlashBorrower();
@@ -91,6 +131,17 @@ contract ArchFlashLoanTest is Test {
         usdc.mint(address(borrower), 1e18);
         vm.expectRevert("flash: bad callback");
         cUSDC.flashLoan(IERC3156FlashBorrower(address(borrower)), address(usdc), 500_000e18, "");
+    }
+
+    function test_flashLoan_callbackCannotReenterMarket() public {
+        uint256 amount = 500_000e18;
+        uint256 fee = (amount * FLASH_FEE_BPS) / 10_000;
+        ReentrantFlashBorrower reentrant = new ReentrantFlashBorrower(cUSDC, usdc);
+        usdc.mint(address(reentrant), fee);
+
+        assertTrue(cUSDC.flashLoan(reentrant, address(usdc), amount, ""));
+        assertTrue(reentrant.reentryBlocked());
+        assertEq(cUSDC.totalReserves(), fee);
     }
 
     function test_flashLoan_exceedsCashReverts() public {
